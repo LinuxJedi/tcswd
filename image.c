@@ -94,7 +94,7 @@ static void load_hex(struct image *im, const char *path)
     if (!f)
         die("%s: %s", path, strerror(errno));
     while (fgets(line, sizeof(line), f)) {
-        uint32_t cnt, addr, type, v, sum = 0;
+        uint32_t cnt, addr = 0, type = 0, v, sum = 0;
         size_t len = strcspn(line, "\r\n");
 
         lineno++;
