@@ -893,8 +893,9 @@ static void run_monitor(const char *line, FILE *out)
             "monitor reset [halt]  reset the target and halt at the reset "
             "vector\n"
             "monitor info          show the target IDs and flash options\n"
-            "monitor delay [US]    show or set the idle time per quad-word "
-            "while programming\n"
+            "monitor delay [QW [BURST]]  show or set the time allowed to "
+            "program a\n"
+            "                      quad-word and a burst of 8, in us\n"
             "After a reset, run \"maintenance flush register-cache\" (or "
             "flushregs) so GDB\nsees the new register values.\n");
     }
@@ -917,9 +918,17 @@ static void run_monitor(const char *line, FILE *out)
     }
     else if (strncmp(line, "delay", 5) == 0 &&
              (line[5] == '\0' || line[5] == ' ')) {
-        if (line[5])
-            flash_prog_delay_us = (unsigned)strtoul(line + 6, NULL, 0);
-        fprintf(out, "%u us per quad-word\n", flash_prog_delay_us);
+        if (line[5]) {
+            char *end;
+            unsigned qw = (unsigned)strtoul(line + 6, &end, 0);
+
+            if (qw)
+                flash_qw_delay_us = qw;
+            if (*end == ' ' && strtoul(end + 1, NULL, 0))
+                flash_burst_delay_us = (unsigned)strtoul(end + 1, NULL, 0);
+        }
+        fprintf(out, "%u us per quad-word, %u us per burst\n",
+                flash_qw_delay_us, flash_burst_delay_us);
     }
     else {
         fprintf(out, "unknown command \"%s\"; try \"monitor help\"\n", line);

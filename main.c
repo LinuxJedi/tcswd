@@ -68,12 +68,24 @@ static void usage(void)
         "options:\n"
         "  -s SERIAL   adapter serial (default: first Tag-Connect FT232H)\n"
         "  -p PORT     GDB server port (default 3333)\n"
+        "  -f KHZ      SWCLK frequency (default 10000)\n"
         "  -n          do not reset the target after flashing\n"
         "  -V          do not verify after flashing\n"
-        "  -d US       idle time per quad-word while programming "
-        "(default 200)\n"
+        "  -d QW[,BURST]  time allowed to program a quad-word and a burst\n"
+        "              of 8, in us (default 150,480)\n"
         "  -v          verbose (twice for the GDB packets)\n");
     exit(2);
+}
+
+static void parse_delays(const char *s)
+{
+    char *end;
+
+    flash_qw_delay_us = (unsigned)strtoul(s, &end, 0);
+    if (*end == ',')
+        flash_burst_delay_us = (unsigned)strtoul(end + 1, &end, 0);
+    if (*end || flash_qw_delay_us == 0 || flash_burst_delay_us == 0)
+        die("bad delays: %s", s);
 }
 
 static void cmd_flash(const char *path, uint32_t addr, int do_verify,
@@ -85,6 +97,8 @@ static void cmd_flash(const char *path, uint32_t addr, int do_verify,
     image_load(&im, path, addr);
     reset_halt();
     flash_probe(&t);
+    /* Keep the faster clock for the verify too */
+    stm32_clock_boost();
     flash_image(&t, &im, NULL, stdout);
     if (do_verify) {
         double t0 = now();
@@ -94,6 +108,7 @@ static void cmd_flash(const char *path, uint32_t addr, int do_verify,
             die("verify FAILED: %d bytes differ", bad);
         printf("  verified in %.1f s\n", now() - t0);
     }
+    stm32_clock_restore();
     if (do_reset) {
         reset_run();
         printf("  target reset and running\n");
@@ -138,13 +153,14 @@ int main(int argc, char **argv)
     const char *serial = NULL;
     int do_reset = 1, do_verify = 1, port = 3333, opt;
 
-    while ((opt = getopt(argc, argv, "s:p:nVd:vh")) != -1) {
+    while ((opt = getopt(argc, argv, "s:p:f:nVd:vh")) != -1) {
         switch (opt) {
         case 's': serial = optarg; break;
         case 'p': port = (int)parse_u32(optarg); break;
         case 'n': do_reset = 0; break;
         case 'V': do_verify = 0; break;
-        case 'd': flash_prog_delay_us = parse_u32(optarg); break;
+        case 'f': swd_set_clock(parse_u32(optarg)); break;
+        case 'd': parse_delays(optarg); break;
         case 'v': verbose++; break;
         default: usage();
         }

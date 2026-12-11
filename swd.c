@@ -81,6 +81,8 @@ static uint32_t csw_base;
  * reads happen during their own data phase. Raised when a WAIT is seen. */
 static unsigned ap_widle = 16;
 static unsigned ap_ridle = 0;
+/* SWCLK frequency for the clocked MPSSE commands */
+static unsigned clk_khz = 10000;
 
 /* ---- MPSSE command queue ---------------------------------------------- */
 
@@ -152,36 +154,38 @@ static void run_cmds(void)
     nrd = 0;
 }
 
-static void wbit(int b)
-{
-    uint8_t d = b ? PIN_SWDIO : 0;
+/* SWCLK idles low. Every SWD bit is one MPSSE clock: the host changes
+ * SWDIO on the falling edge, and the target samples it, and changes its
+ * own output, on the rising edge. */
 
-    pins(d, PIN_SWCLK | PIN_SWDIO);
-    pins(d | PIN_SWCLK, PIN_SWCLK | PIN_SWDIO);
+/* Shift n bits (LSB first) out on SWDIO with the TMS command, which takes
+ * up to 7 bits. Bit 7 of the data byte would go to TDI, which is nRESET:
+ * keep it 0, so an asserted nRESET stays low. */
+static void tms_bits(uint64_t v, int n)
+{
+    while (n > 0) {
+        int k = n > 7 ? 7 : n;
+
+        q(0x4B);
+        q((uint8_t)(k - 1));
+        q((uint8_t)(v & 0x7Fu));
+        v >>= k;
+        n -= k;
+    }
 }
 
-/* Sample SWDIO while SWCLK is low, then raise SWCLK */
-static void rbit(void)
+static void tms_ones(int n)
 {
-    pins(0, PIN_SWCLK);
-    q(0x81);
-    nrd++;
-    pins(PIN_SWCLK, PIN_SWCLK);
+    while (n > 0) {
+        int k = n > 56 ? 56 : n;
+
+        tms_bits(~0ULL, k);
+        n -= k;
+    }
 }
 
-static void wbits(uint64_t v, int n)
-{
-    for (int i = 0; i < n; i++)
-        wbit((int)((v >> i) & 1));
-}
-
-static void rbits(int n)
-{
-    for (int i = 0; i < n; i++)
-        rbit();
-}
-
-void q_idle(unsigned n)
+/* Clock SWCLK n times without changing SWDIO */
+static void clocks(unsigned n)
 {
     while (n >= 8) {
         unsigned bytes = n / 8;
@@ -199,6 +203,38 @@ void q_idle(unsigned n)
     }
 }
 
+/* Read SWDIO, in the low half of SWCLK after the target's rising edge */
+static void sample(void)
+{
+    q(0x81);
+    nrd++;
+}
+
+static void swdio_release(void)
+{
+    pins(0, PIN_SWCLK);
+}
+
+static void swdio_drive(void)
+{
+    pins(0, PIN_SWCLK | PIN_SWDIO);
+}
+
+void q_idle(unsigned us)
+{
+    clocks((unsigned)(((uint64_t)us * clk_khz + 999u) / 1000u));
+}
+
+void swd_set_clock(unsigned khz)
+{
+    clk_khz = khz;
+}
+
+unsigned swd_clock(void)
+{
+    return clk_khz;
+}
+
 void more_idle(int write)
 {
     unsigned *p = write ? &ap_widle : &ap_ridle;
@@ -209,6 +245,26 @@ void more_idle(int write)
     if (verbose)
         fprintf(stderr, "AP %s idle now %u us\n", write ? "write" : "read",
                 *p);
+}
+
+void swd_get_idle(unsigned *write_us, unsigned *read_us)
+{
+    *write_us = ap_widle;
+    *read_us = ap_ridle;
+}
+
+void swd_set_idle(unsigned write_us, unsigned read_us)
+{
+    ap_widle = write_us;
+    ap_ridle = read_us;
+}
+
+void swd_min_idle(unsigned write_us, unsigned read_us)
+{
+    if (ap_widle < write_us)
+        ap_widle = write_us;
+    if (ap_ridle < read_us)
+        ap_ridle = read_us;
 }
 
 /* ---- SWD transfers ------------------------------------------------------ */
@@ -233,8 +289,8 @@ static void flush_queue(void)
     run_cmds();
     for (int r = 0; r < nrec; r++) {
         int i = recs[r].idx;
-        int ack = rbitval(i + 1) | (rbitval(i + 2) << 1) |
-                  (rbitval(i + 3) << 2);
+        int ack = rbitval(i) | (rbitval(i + 1) << 1) |
+                  (rbitval(i + 2) << 2);
 
         if (ack != ACK_OK) {
             if (!q_err)
@@ -245,8 +301,8 @@ static void flush_queue(void)
             uint32_t v = 0;
 
             for (int b = 0; b < 32; b++)
-                v |= (uint32_t)rbitval(i + 4 + b) << b;
-            if (rbitval(i + 36) != parity32(v)) {
+                v |= (uint32_t)rbitval(i + 3 + b) << b;
+            if (rbitval(i + 35) != parity32(v)) {
                 if (!q_err)
                     q_err = ACK_PARITY;
                 continue;
@@ -268,23 +324,38 @@ static void q_xfer(int ap, int rnw, int a, uint32_t wdata, uint32_t *dst)
         flush_queue();
     req |= (uint8_t)((((req >> 1) ^ (req >> 2) ^ (req >> 3) ^
                        (req >> 4)) & 1) << 5);
-    wbits(req, 8);
+    tms_bits(req, 8);
+    swdio_release();
+    /* turnaround, then the ACK bits */
+    clocks(1);
     recs[nrec].idx = nrd;
     recs[nrec].rnw = rnw;
     recs[nrec].dst = dst;
     nrec++;
     if (rnw) {
-        /* turnaround, ACK, data, parity, turnaround */
-        rbits(1 + 3 + 32 + 1 + 1);
+        /* ACK, data, parity, then turnaround */
+        for (int i = 0; i < 3 + 32 + 1; i++) {
+            sample();
+            if (i < 3 + 32)
+                clocks(1);
+        }
+        clocks(2);
+        swdio_drive();
+        tms_bits(0, 2);
     }
     else {
-        /* turnaround, ACK, turnaround, then the data phase is always sent
-         * (overrun detection is on, so the target expects it) */
-        rbits(1 + 3 + 1);
-        wbits(wdata, 32);
-        wbit(parity32(wdata));
+        /* ACK, turnaround, then the data phase, which is always sent
+         * (overrun detection is on, so the target expects it), and two
+         * idle cycles */
+        for (int i = 0; i < 3; i++) {
+            sample();
+            if (i < 2)
+                clocks(1);
+        }
+        clocks(2);
+        swdio_drive();
+        tms_bits((uint64_t)wdata | ((uint64_t)parity32(wdata) << 32), 35);
     }
-    wbits(0, 2);
     if (ap)
         q_idle(rnw ? ap_ridle : ap_widle);
 }
@@ -364,10 +435,10 @@ static void set_csw(uint32_t csw)
 
 static void seq_jtag_to_swd(void)
 {
-    wbits(~0ULL, 56);
-    wbits(0xE79E, 16);
-    wbits(~0ULL, 56);
-    wbits(0, 16);
+    tms_ones(56);
+    tms_bits(0xE79E, 16);
+    tms_ones(56);
+    tms_bits(0, 16);
     run_cmds();
 }
 
@@ -378,15 +449,15 @@ static void seq_dormant_to_swd(void)
         0xe9, 0xaf, 0xdd, 0xe3, 0xa2, 0x0e, 0xbc, 0x19,
     };
 
-    wbits(~0ULL, 8);
-    wbits(0x33bbbbbaULL, 31);
-    wbits(~0ULL, 8);
-    for (int i = 0; i < 128; i++)
-        wbit((alert[i / 8] >> (i % 8)) & 1);
-    wbits(0, 4);
-    wbits(0x1A, 8);
-    wbits(~0ULL, 56);
-    wbits(0, 16);
+    tms_ones(8);
+    tms_bits(0x33bbbbbaULL, 31);
+    tms_ones(8);
+    for (int i = 0; i < 16; i++)
+        tms_bits(alert[i], 8);
+    tms_bits(0, 4);
+    tms_bits(0x1A, 8);
+    tms_ones(56);
+    tms_bits(0, 16);
     run_cmds();
 }
 
@@ -421,9 +492,22 @@ int swd_connect(int quiet)
         }
         if ((v & 0xA0000000u) != 0xA0000000u)
             continue;
-        ap_read(AP_CSW, &csw);
-        if ((r = swd_sync()) != ACK_OK)
+        /* The first AP access shows how slow the target clock is */
+        for (int k = 0; k < 6; k++) {
+            ap_read(AP_CSW, &csw);
+            if ((r = swd_sync()) != ACK_OK) {
+                dp_write(DP_ABORT, 0x1E);
+                swd_sync();
+                more_idle(0);
+                continue;
+            }
+            break;
+        }
+        if (r != ACK_OK) {
+            if (verbose)
+                fprintf(stderr, "AP CSW read: %s\n", ackstr(r));
             continue;
+        }
         csw_base = csw & ~CSW_MASK;
         set_csw(csw_for(CSW_SIZE32, 0));
         if ((r = swd_sync()) != ACK_OK)
@@ -792,6 +876,7 @@ void adapter_open(const char *serial)
 {
     struct ftdi_device_list *list = NULL, *d;
     struct libusb_device *dev = NULL;
+    unsigned div;
     int n;
 
     ftdi = ftdi_new();
@@ -833,15 +918,20 @@ void adapter_open(const char *serial)
     ftdi_tcioflush(ftdi);
     usleep(50000);
     mpsse_sync();
-    /* 60 MHz base clock, no adaptive or 3-phase clocking, no loopback,
-     * 1 MHz clock for the q_idle() cycles */
+    /* 60 MHz base clock, no adaptive or 3-phase clocking, no loopback */
     q(0x8A);
     q(0x97);
     q(0x8D);
     q(0x85);
+    if (clk_khz > 30000)
+        clk_khz = 30000;
+    if (clk_khz < 100)
+        clk_khz = 100;
+    div = 30000u / clk_khz - 1u;
+    clk_khz = 30000u / (div + 1u);
     q(0x86);
-    q(29);
-    q(0);
+    q((uint8_t)(div & 0xFF));
+    q((uint8_t)(div >> 8));
     pins(0, PIN_SWCLK | PIN_SWDIO);
     run_cmds();
 }

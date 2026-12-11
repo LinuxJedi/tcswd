@@ -36,8 +36,9 @@ struct flash_info {
     uint32_t optr;
 };
 
-/* Idle time after each quad-word while programming */
-extern unsigned flash_prog_delay_us;
+/* Time allowed to program a quad-word, and a burst of 8 */
+extern unsigned flash_qw_delay_us;
+extern unsigned flash_burst_delay_us;
 
 void flash_probe(struct flash_info *t);
 void flash_print_info(const struct flash_info *t, FILE *out);
@@ -52,6 +53,13 @@ void flash_image(const struct flash_info *t, const struct image *im,
                  const uint8_t *erase, FILE *out);
 /* Returns the number of bytes that differ */
 int flash_verify(const struct image *im, FILE *out);
+
+/* Run the target from MSIS at 24 MHz instead of the 4 MHz reset clock,
+ * which makes the AP faster. Only done when the target runs from MSIS
+ * (as after a reset); returns -1 otherwise. flash_image() does this
+ * itself if it was not done. */
+int stm32_clock_boost(void);
+void stm32_clock_restore(void);
 
 /* Configure DBGMCU so the debug connection survives Stop and Standby and
  * the watchdogs stop while the core is halted */

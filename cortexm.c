@@ -65,6 +65,7 @@ int cm_connect_under_reset(void)
     wr32(DEMCR_REG, DEMCR_VC_CORERESET);
     nrst_set(0);
     usleep(20000);
+    swd_min_idle(16, 16);
     swd_recover();
     /* Do not catch the next reset, which may be the firmware's own */
     wr32(DEMCR_REG, 0);
@@ -214,20 +215,26 @@ int cm_read_regs(const uint8_t *sel, int n, uint32_t *vals)
 
 void reset_halt(void)
 {
-    uint32_t v, demcr;
+    uint32_t v, demcr, dfsr;
 
     wr32_or_die(DHCSR_REG, DBGKEY | C_DEBUGEN | C_HALT);
     demcr = rd32_or_die(DEMCR_REG);
     wr32_or_die(DEMCR_REG, demcr | DEMCR_VC_CORERESET);
-    rd32_or_die(DHCSR_REG); /* clear S_RESET_ST */
+    cm_dfsr();
     nrst_pulse(5);
     usleep(20000);
+    /* The core now runs from the reset clock */
+    swd_min_idle(16, 16);
     swd_recover();
+    /* The reset vector catch is sticky in DFSR. S_RESET_ST is cleared by
+     * any read, which may be one that got WAIT and was retried. */
+    dfsr = rd32_or_die(DFSR_REG);
     v = rd32_or_die(DHCSR_REG);
-    if (!(v & S_RESET_ST)) {
+    if (!(dfsr & DFSR_VCATCH) && !(v & S_RESET_ST)) {
         fprintf(stderr, "tcswd: nRESET had no effect, using SYSRESETREQ\n");
         wr32(AIRCR_REG, 0x05FA0004u);
         usleep(20000);
+        swd_min_idle(16, 16);
         swd_recover();
         v = rd32_or_die(DHCSR_REG);
     }

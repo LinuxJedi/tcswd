@@ -45,16 +45,87 @@
 #define NSCR_PER      0x2u
 #define NSCR_PNB_POS  3
 #define NSCR_BKER     (1u << 11)
+#define NSCR_BWR      (1u << 14)
 #define NSCR_STRT     (1u << 16)
 #define NSCR_LOCK     (1u << 31)
 #define OPTR_SWAP     (1u << 20)
 #define OPTR_DUALBANK (1u << 21)
 #define OPTR_TZEN     (1u << 31)
 
+#define FLASH_ACR     (FLASH_REG + 0x00u)
+
+#define RCC_CR        0x46020C00u
+#define RCC_ICSCR1    0x46020C08u
+#define RCC_CFGR1     0x46020C1Cu
+#define CR_MSISRDY    (1u << 2)
+#define ICSCR1_MSIRGSEL (1u << 23)
+#define ICSCR1_MSISRANGE (0xFu << 28)
+#define CFGR1_SWS     (3u << 2)
+
 #define ICACHE_CR     0x40030400u
 #define ICACHE_SR     0x40030404u
 
-unsigned flash_prog_delay_us = 200;
+/* Programming takes 118 us per quad-word, or 48 us per quad-word in a
+ * burst (8 quad-words): these leave about 25% spare. */
+unsigned flash_qw_delay_us = 150;
+unsigned flash_burst_delay_us = 480;
+
+/* Idle after each word written to the flash write buffer */
+static unsigned data_idle_us;
+
+static int boosted;
+static uint32_t saved_acr, saved_icscr1;
+
+static int wait_msis(void)
+{
+    for (int i = 0; i < 100; i++) {
+        uint32_t v;
+
+        if (rd32(RCC_CR, &v) == 0 && (v & CR_MSISRDY))
+            return 0;
+    }
+    return -1;
+}
+
+int stm32_clock_boost(void)
+{
+    uint32_t cfgr1;
+
+    if (boosted)
+        return 0;
+    /* Only from MSIS, as after a reset */
+    if (rd32(RCC_CFGR1, &cfgr1) != 0 || (cfgr1 & CFGR1_SWS) != 0)
+        return -1;
+    saved_acr = rd32_or_die(FLASH_ACR);
+    saved_icscr1 = rd32_or_die(RCC_ICSCR1);
+    /* 24 MHz needs one wait state in voltage range 4, the reset range */
+    if ((saved_acr & 0xFu) == 0) {
+        wr32_or_die(FLASH_ACR, saved_acr | 1u);
+        if ((rd32_or_die(FLASH_ACR) & 0xFu) != 1u)
+            die("could not set the flash wait states");
+    }
+    wr32_or_die(RCC_ICSCR1, (saved_icscr1 & ~ICSCR1_MSISRANGE) |
+                (1u << 28) | ICSCR1_MSIRGSEL);
+    if (wait_msis() != 0)
+        die("MSIS did not settle at 24 MHz");
+    boosted = 1;
+    swd_set_idle(2, 0);
+    if (verbose)
+        fprintf(stderr, "target clock raised to 24 MHz\n");
+    return 0;
+}
+
+void stm32_clock_restore(void)
+{
+    if (!boosted)
+        return;
+    boosted = 0;
+    swd_set_idle(16, 8);
+    wr32_or_die(RCC_ICSCR1, saved_icscr1);
+    if (wait_msis() != 0)
+        die("MSIS did not settle after restoring the clock");
+    wr32_or_die(FLASH_ACR, saved_acr);
+}
 
 void flash_probe(struct flash_info *t)
 {
@@ -157,41 +228,67 @@ static void flash_erase_page(const struct flash_info *t, uint32_t off)
     }
 }
 
-/* Program one page from buf (PAGE_SIZE bytes). Quad-words that are all
- * 0xFF are left erased. Returns 0, or -1 if a transfer failed. */
+static int blank16(const uint8_t *p)
+{
+    for (int k = 0; k < 16; k++)
+        if (p[k] != 0xFF)
+            return 0;
+    return 1;
+}
+
+/* Program one page from buf (PAGE_SIZE bytes). A 128-byte block with no
+ * blank quad-word is written as a burst of 8 quad-words, which programs
+ * 2.5 times faster; other quad-words are written one at a time, and blank
+ * ones are left erased. The delays after each are fixed, since there is no
+ * way to wait for BSY inside a queued batch. Returns 0, or -1 if a
+ * transfer failed. */
 static int flash_program_page(uint32_t off, const uint8_t *buf)
 {
-    uint32_t sr;
+    uint32_t sr, mode = 0, base = FLASH_BASE + off;
+    unsigned widle, ridle;
     int r;
 
     flash_wait(100);
-    wr32_or_die(FLASH_NSCR, NSCR_PG);
-    q_inc_begin();
-    for (uint32_t i = 0; i < PAGE_SIZE; i += 16) {
-        const uint8_t *qw = buf + i;
-        int blank = 1;
+    swd_get_idle(&widle, &ridle);
+    swd_set_idle(data_idle_us, ridle);
+    for (uint32_t b = 0; b < PAGE_SIZE; b += 128) {
+        uint32_t want;
+        int used = 0;
 
-        for (int k = 0; k < 16; k++) {
-            if (qw[k] != 0xFF) {
-                blank = 0;
-                break;
-            }
-        }
-        if (blank)
+        for (uint32_t i = 0; i < 128; i += 16)
+            used += !blank16(buf + b + i);
+        if (!used)
             continue;
-        q_tar(FLASH_BASE + off + i);
-        for (int k = 0; k < 16; k += 4)
-            q_drw(le32(qw + k));
-        /* let the quad-word program before the next AP access */
-        q_idle(flash_prog_delay_us);
+        want = used == 8 ? (NSCR_PG | NSCR_BWR) : NSCR_PG;
+        if (want != mode) {
+            q_wr32(FLASH_NSCR, want);
+            q_idle(16);
+            mode = want;
+        }
+        q_inc_begin();
+        if (used == 8) {
+            q_tar(base + b);
+            for (uint32_t k = 0; k < 128; k += 4)
+                q_drw(le32(buf + b + k));
+            q_idle(flash_burst_delay_us);
+            continue;
+        }
+        for (uint32_t i = 0; i < 128; i += 16) {
+            if (blank16(buf + b + i))
+                continue;
+            q_tar(base + b + i);
+            for (uint32_t k = 0; k < 16; k += 4)
+                q_drw(le32(buf + b + i + k));
+            q_idle(flash_qw_delay_us);
+        }
     }
     r = swd_sync();
+    swd_set_idle(widle, ridle);
     if (r != ACK_OK) {
         /* Some words were dropped, so the write buffer may be left part
          * full (WDW); the caller resets the target and starts again. */
         if (verbose)
-            fprintf(stderr, "page 0x%08x: transfer %s\n",
-                    FLASH_BASE + off, ackstr(r));
+            fprintf(stderr, "page 0x%08x: transfer %s\n", base, ackstr(r));
         swd_recover();
         return -1;
     }
@@ -200,8 +297,7 @@ static int flash_program_page(uint32_t off, const uint8_t *buf)
     if (sr & NSSR_ERRORS) {
         wr32(FLASH_NSSR, NSSR_ERRORS | NSSR_EOP);
         if (verbose)
-            fprintf(stderr, "page 0x%08x: NSSR 0x%08x\n",
-                    FLASH_BASE + off, sr);
+            fprintf(stderr, "page 0x%08x: NSSR 0x%08x\n", base, sr);
         return -1;
     }
     return 0;
@@ -234,6 +330,7 @@ void flash_image(const struct flash_info *t, const struct image *im,
     static uint8_t page[PAGE_SIZE];
     static uint32_t words[PAGE_SIZE / 4];
     uint32_t npages = 0, done = 0;
+    int was_boosted = boosted;
     double t0, t1;
 
     flash_check(t);
@@ -250,6 +347,9 @@ void flash_image(const struct flash_info *t, const struct image *im,
     else if (out)
         fprintf(out, "Erasing %u pages\n", npages);
 
+    if (!was_boosted)
+        stm32_clock_boost();
+    data_idle_us = boosted ? 1 : 4;
     flash_unlock();
     t0 = now();
     for (uint32_t poff = 0; poff < t->flash_size; poff += PAGE_SIZE) {
@@ -274,13 +374,20 @@ void flash_image(const struct flash_info *t, const struct image *im,
                 ok = 1;
             }
             else {
-                flash_prog_delay_us *= 2;
-                more_idle(1);
+                int had = boosted;
+
+                flash_qw_delay_us *= 2;
+                flash_burst_delay_us *= 2;
+                data_idle_us = data_idle_us * 2 + 1;
                 fprintf(stderr, "\ntcswd: page 0x%08x failed, retrying "
-                        "with %u us per quad-word\n", FLASH_BASE + poff,
-                        flash_prog_delay_us);
-                /* a reset clears a part-filled write buffer */
+                        "with delays of %u/%u us\n", FLASH_BASE + poff,
+                        flash_qw_delay_us, flash_burst_delay_us);
+                /* A reset clears a part-filled write buffer, and puts the
+                 * clock back to 4 MHz */
                 reset_halt();
+                boosted = 0;
+                if (had)
+                    stm32_clock_boost();
                 flash_unlock();
             }
         }
@@ -295,6 +402,8 @@ void flash_image(const struct flash_info *t, const struct image *im,
     }
     flash_lock();
     icache_invalidate();
+    if (!was_boosted)
+        stm32_clock_restore();
     t1 = now();
     if (out) {
         fprintf(out, "\n  took %.1f s", t1 - t0);

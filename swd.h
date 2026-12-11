@@ -18,8 +18,10 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* SWD bit-banged on an FT232H through MPSSE GPIO commands, with SWDIO on
- * ADBUS3 (TMS), SWCLK on ADBUS0 (TCK) and nRESET on ADBUS1 (TDI).
+/* SWD on an FT232H with SWDIO on ADBUS3 (TMS), SWCLK on ADBUS0 (TCK) and
+ * nRESET on ADBUS1 (TDI). Bits to the target are shifted out with the
+ * MPSSE TMS command; bits from the target are sampled with GPIO reads,
+ * since the MPSSE can only clock data in on TDO.
  *
  * Transfers are queued and sent in batches with overrun detection on, so
  * a transfer that got WAIT or FAULT, and every one after it in the batch,
@@ -39,6 +41,9 @@
 
 extern uint32_t swd_dpidr;
 
+/* SWCLK frequency in kHz; set it before adapter_open() */
+void swd_set_clock(unsigned khz);
+unsigned swd_clock(void);
 void adapter_open(const char *serial);
 
 /* nRESET on TC2030 pin 3 */
@@ -55,6 +60,12 @@ void swd_abort_queue(void);
 const char *ackstr(int ack);
 /* Raise the idle time after AP writes (write=1) or reads (write=0) */
 void more_idle(int write);
+/* Idle time after AP writes and reads, in us. The AP runs on the target
+ * clock, so it needs about 16 us per access at the 4 MHz reset clock. */
+void swd_get_idle(unsigned *write_us, unsigned *read_us);
+void swd_set_idle(unsigned write_us, unsigned read_us);
+/* Raise the idle times to at least these */
+void swd_min_idle(unsigned write_us, unsigned read_us);
 
 /* Queued word accesses (no auto-increment). Read results are valid after
  * swd_sync() returns ACK_OK. */
@@ -64,8 +75,8 @@ void q_wr32(uint32_t addr, uint32_t v);
 void q_inc_begin(void);
 void q_tar(uint32_t addr);
 void q_drw(uint32_t v);
-/* Idle SWCLK cycles with SWDIO low, at 1 MHz (so cycles = us) */
-void q_idle(unsigned cycles);
+/* Idle for a time in us, clocking SWCLK with SWDIO low */
+void q_idle(unsigned us);
 
 /* Synchronous accesses. They return 0, or -1 on a bus error or when the
  * retries run out. */
